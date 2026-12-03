@@ -1,0 +1,55 @@
+name: Sync prices
+
+on:
+  schedule:
+    # TCGCSV updates around 20:00 UTC; scheduled runs can start late, so leave room.
+    - cron: "30 21 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if TCGCSV hasn't updated"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-prices
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test
+        run: python -m unittest discover -s tests -t .
+
+      - name: Build the price file
+        id: sync
+        run: >
+          python sync.py --out public
+          --previous "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/last-updated.txt"
+          ${{ inputs.force && '--force' || '' }}
+
+      # Replaces gh-pages with a single fresh commit each day, so the branch doesn't
+      # pile up a megabyte of history daily. The push also counts as repository
+      # activity, which keeps GitHub from switching off this schedule after 60 idle days.
+      - name: Publish to GitHub Pages
+        if: steps.sync.outputs.changed == 'true'
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./public
+          publish_branch: gh-pages
+          force_orphan: true
+          user_name: "github-actions[bot]"
+          user_email: "41898282+github-actions[bot]@users.noreply.github.com"
+          commit_message: "Prices from TCGCSV's ${{ steps.sync.outputs.snapshot }} snapshot"
