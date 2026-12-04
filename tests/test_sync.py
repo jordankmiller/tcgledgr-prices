@@ -14,6 +14,30 @@ def prices_url(group_id):
     return f"{sync.BASE_URL}/tcgplayer/3/{group_id}/prices"
 
 
+def products_url(group_id):
+    return f"{sync.BASE_URL}/tcgplayer/3/{group_id}/products"
+
+
+# Shaped like TCGCSV's real products (trimmed): a card has Number and Rarity in its
+# extendedData; sealed product has neither.
+SILVER_TEMPEST_PRODUCTS = {
+    "success": True,
+    "errors": [],
+    "results": [
+        {"productId": 451396, "name": "Lugia VSTAR", "groupId": 3170,
+         "extendedData": [{"name": "Number", "value": "139/195"}, {"name": "Rarity", "value": "Ultra Rare"},
+                          {"name": "HP", "value": "280"}]},
+        {"productId": 283388, "name": "Silver Tempest Booster Box", "groupId": 3170,
+         "extendedData": [{"name": "UPC", "value": "820650851288"}]},
+        {"productId": 283390, "name": "  ", "groupId": 3170, "extendedData": []},
+    ],
+}
+
+
+def no_products():
+    return json.dumps({"results": []}).encode()
+
+
 # Shaped like TCGCSV's real responses (Silver Tempest, group 3170).
 SILVER_TEMPEST = {
     "success": True,
@@ -43,7 +67,7 @@ def fake_fetch(responses):
 
 def groups_body(*group_ids):
     return json.dumps({"totalItems": len(group_ids), "success": True, "errors": [],
-                       "results": [{"groupId": g, "name": f"Set {g}"} for g in group_ids]}).encode()
+                       "results": [{"groupId": g, "name": f"SWSH12: Set {g}"} for g in group_ids]}).encode()
 
 
 class CentsTests(unittest.TestCase):
@@ -92,15 +116,42 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(sync.normalized_snapshot("2026-12-03T13:06:15-0700"), "2026-12-03T20:06:15Z")
 
 
+class SetNameTests(unittest.TestCase):
+    def test_drops_era_codes(self):
+        self.assertEqual(sync.set_name("SWSH12: Silver Tempest"), "Silver Tempest")
+        self.assertEqual(sync.set_name("SV: Scarlet & Violet 151"), "Scarlet & Violet 151")
+        self.assertEqual(sync.set_name("SWSH: Crown Zenith: Galarian Gallery"), "Crown Zenith: Galarian Gallery")
+        self.assertEqual(sync.set_name("SM - Cosmic Eclipse"), "Cosmic Eclipse")
+        self.assertEqual(sync.set_name("MEE: Mega Evolution Energies"), "Mega Evolution Energies")
+
+    def test_leaves_plain_names(self):
+        for name in ["Base Set", "Celebrations", "McDonald's Promos 2024", "Pokemon GO", "EX Dragon Frontiers"]:
+            self.assertEqual(sync.set_name(name), name)
+
+
+class AddProductsTests(unittest.TestCase):
+    def test_files_name_set_number_and_rarity(self):
+        products = {}
+        sync.add_products(products, SILVER_TEMPEST_PRODUCTS["results"], 3170)
+        self.assertEqual(products["451396"], ["Lugia VSTAR", 3170, "139/195", "Ultra Rare"])
+        self.assertEqual(products["283388"], ["Silver Tempest Booster Box", 3170, None, None])
+        self.assertNotIn("283390", products)
+
+
 class BuildTests(unittest.TestCase):
     def test_builds_from_every_group(self):
         other = {"results": [{"productId": 9, "marketPrice": 1.5, "subTypeName": "Normal"}]}
         fetch = fake_fetch({
             GROUPS_URL: groups_body(3170, 3171),
             prices_url(3170): json.dumps(SILVER_TEMPEST).encode(),
+            products_url(3170): json.dumps(SILVER_TEMPEST_PRODUCTS).encode(),
             prices_url(3171): json.dumps(other).encode(),
+            products_url(3171): no_products(),
         })
-        file = sync.build("2026-12-03T20:06:15Z", fetch, gap=0)
+        file, catalog = sync.build("2026-12-03T20:06:15Z", fetch, gap=0)
+        self.assertEqual(catalog["sets"], {"3170": "Set 3170", "3171": "Set 3171"})
+        self.assertEqual(catalog["products"]["451396"], ["Lugia VSTAR", 3170, "139/195", "Ultra Rare"])
+        self.assertNotIn("snapshot", catalog)
         self.assertEqual(file["v"], 1)
         self.assertEqual(file["snapshot"], "2026-12-03T20:06:15Z")
         self.assertEqual(file["groups"], 2)
@@ -112,15 +163,28 @@ class BuildTests(unittest.TestCase):
         fetch = fake_fetch({
             GROUPS_URL: groups_body(3170, 3171),
             prices_url(3170): json.dumps(SILVER_TEMPEST).encode(),
+            products_url(3170): json.dumps(SILVER_TEMPEST_PRODUCTS).encode(),
             prices_url(3171): urllib.error.URLError("timed out"),
         })
-        file = sync.build("2026-12-03T20:06:15Z", fetch, gap=0)
+        file, catalog = sync.build("2026-12-03T20:06:15Z", fetch, gap=0)
         self.assertEqual(file["skippedGroups"], [3171])
         self.assertIn("451396", file["prices"])
+        self.assertNotIn("3171", catalog["sets"])
+
+    def test_a_group_whose_products_fail_is_skipped_in_both(self):
+        fetch = fake_fetch({
+            GROUPS_URL: groups_body(3170),
+            prices_url(3170): json.dumps(SILVER_TEMPEST).encode(),
+            products_url(3170): urllib.error.URLError("timed out"),
+        })
+        file, catalog = sync.build("s", fetch, gap=0)
+        self.assertEqual(file["skippedGroups"], [3170])
+        self.assertEqual(file["prices"], {})
+        self.assertEqual(catalog["products"], {})
 
     def test_records_a_group_with_a_corrupt_body(self):
         fetch = fake_fetch({GROUPS_URL: groups_body(1), prices_url(1): b"<html>oops"})
-        self.assertEqual(sync.build("s", fetch, gap=0)["skippedGroups"], [1])
+        self.assertEqual(sync.build("s", fetch, gap=0)[0]["skippedGroups"], [1])
 
 
 class CheckTests(unittest.TestCase):
@@ -128,20 +192,27 @@ class CheckTests(unittest.TestCase):
         return {"groups": groups, "skippedGroups": list(range(skipped)),
                 "prices": {str(i): {"Normal": 100} for i in range(prices)}}
 
+    def catalog(self, products=30_000):
+        return {"products": {str(i): ["Card", 1, "1/1", "Rare"] for i in range(products)}}
+
     def test_passes_a_good_night(self):
-        sync.check(self.file(222, 11, 20_000))
+        sync.check(self.file(222, 11, 20_000), self.catalog())
 
     def test_refuses_too_many_failed_sets(self):
         with self.assertRaises(sync.SyncError):
-            sync.check(self.file(222, 12, 20_000))
+            sync.check(self.file(222, 12, 20_000), self.catalog())
 
     def test_refuses_a_thin_file(self):
         with self.assertRaises(sync.SyncError):
-            sync.check(self.file(222, 0, 14_999))
+            sync.check(self.file(222, 0, 14_999), self.catalog())
+
+    def test_refuses_a_thin_catalog(self):
+        with self.assertRaises(sync.SyncError):
+            sync.check(self.file(222, 0, 20_000), self.catalog(24_999))
 
     def test_refuses_no_groups(self):
         with self.assertRaises(sync.SyncError):
-            sync.check(self.file(0, 0, 20_000))
+            sync.check(self.file(0, 0, 20_000), self.catalog())
 
 
 class MainTests(unittest.TestCase):
@@ -153,6 +224,7 @@ class MainTests(unittest.TestCase):
             LAST_UPDATED_URL: b"2026-12-03T20:06:15+0000",
             GROUPS_URL: groups_body(3170),
             prices_url(3170): json.dumps(SILVER_TEMPEST).encode(),
+            products_url(3170): json.dumps(SILVER_TEMPEST_PRODUCTS).encode(),
         }
 
     def tearDown(self):
@@ -160,7 +232,7 @@ class MainTests(unittest.TestCase):
 
     def run_main(self, *extra):
         return sync.main(["--out", str(self.out), "--previous", str(self.previous), *extra],
-                         fetch=fake_fetch(self.responses), gap=0, min_prices=1)
+                         fetch=fake_fetch(self.responses), gap=0, min_prices=1, min_products=1)
 
     def test_writes_the_file_and_its_snapshot(self):
         self.assertEqual(self.run_main(), 0)
@@ -169,6 +241,22 @@ class MainTests(unittest.TestCase):
         self.assertEqual((self.out / sync.LAST_UPDATED_FILE).read_text(), "2026-12-03T20:06:15Z\n")
         # Compact: no spaces after separators.
         self.assertNotIn(": ", (self.out / sync.PRICES_FILE).read_text())
+
+    def test_writes_the_catalog_and_its_version(self):
+        self.assertEqual(self.run_main(), 0)
+        body = (self.out / sync.CATALOG_FILE).read_text()
+        catalog = json.loads(body)
+        self.assertEqual(catalog["sets"], {"3170": "Set 3170"})
+        self.assertEqual(catalog["products"]["451396"], ["Lugia VSTAR", 3170, "139/195", "Ultra Rare"])
+        version = (self.out / sync.CATALOG_VERSION_FILE).read_text().strip()
+        self.assertEqual(version, sync.catalog_version(body))
+        self.assertEqual(len(version), 16)
+
+    def test_an_unchanged_catalog_keeps_its_version(self):
+        self.run_main()
+        first = (self.out / sync.CATALOG_VERSION_FILE).read_text()
+        self.run_main("--force")
+        self.assertEqual((self.out / sync.CATALOG_VERSION_FILE).read_text(), first)
 
     def test_stops_when_nothing_is_new(self):
         self.previous.write_text("2026-12-03T20:06:15Z\n")

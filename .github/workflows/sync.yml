@@ -2,8 +2,10 @@ name: Sync prices
 
 on:
   schedule:
-    # TCGCSV updates around 20:00 UTC; scheduled runs can start late, so leave room.
-    - cron: "30 21 * * *"
+    # 3 AM MST (10:00 UTC; GitHub schedules are UTC only), so 4 AM in Denver while
+    # daylight time is on. TCGCSV updates around 20:00 UTC, so the run has the
+    # previous afternoon's snapshot.
+    - cron: "0 10 * * *"
   workflow_dispatch:
     inputs:
       force:

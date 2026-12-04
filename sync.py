@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Builds pokemon-prices.json: TCGplayer market prices for every Pokémon product,
-from TCGCSV's daily copy of TCGplayer's data.
+from TCGCSV's daily copy of TCGplayer's data — and pokemon-catalog.json beside it, each
+product's name, set, card number and rarity, so a pasted TCGplayer link can fill in a
+card's details.
 
 TCGLedgr downloads that one file instead of calling TCGCSV from every phone, which
 TCGCSV asks apps not to do (https://tcgcsv.com/docs). Run once a day, after TCGCSV
@@ -12,7 +14,9 @@ without writing anything.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 import os
 import sys
 import time
@@ -34,9 +38,18 @@ REQUEST_GAP_SECONDS = 0.25
 # is published as nothing: the app keeps yesterday's file rather than losing prices.
 MAX_FAILED_SHARE = 0.05
 MIN_PRICES = 15_000
+MIN_CATALOG_PRODUCTS = 25_000
 
 PRICES_FILE = "pokemon-prices.json"
+CATALOG_FILE = "pokemon-catalog.json"
+# A short fingerprint of the catalog, so the app downloads the catalog only when it
+# changed (a new set), not every day like the prices.
+CATALOG_VERSION_FILE = "pokemon-catalog-version.txt"
 LAST_UPDATED_FILE = "last-updated.txt"
+
+# TCGplayer's era codes in front of set names: "SWSH12: Silver Tempest",
+# "SM - Cosmic Eclipse", "MEE: Mega Evolution Energies".
+SET_CODE_PREFIX = re.compile(r"^[A-Z]{2,5}[0-9]{0,3}(?::| -)\s+")
 
 
 class SyncError(Exception):
@@ -97,21 +110,52 @@ def normalized_snapshot(text: str) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def build(snapshot: str, fetch: Fetch, gap: float = REQUEST_GAP_SECONDS) -> dict:
+def set_name(group_name: str) -> str:
+    """"SWSH12: Silver Tempest" → "Silver Tempest", the way sellers write it."""
+    return SET_CODE_PREFIX.sub("", group_name.strip(), count=1)
+
+
+def extended(product: dict, name: str) -> Optional[str]:
+    for field in product.get("extendedData") or []:
+        if field.get("name") == name and field.get("value"):
+            return str(field["value"]).strip()
+    return None
+
+
+def add_products(products: dict, rows: Iterable[dict], group_id: int) -> None:
+    """Files each product as [name, set's group ID, card number, rarity]. Sealed
+    product has no card number or rarity (null) — which is how the app tells it apart."""
+    for row in rows:
+        product = row.get("productId")
+        name = (row.get("name") or "").strip()
+        if product is None or not name:
+            continue
+        products[str(product)] = [name, group_id, extended(row, "Number"), extended(row, "Rarity")]
+
+
+def build(snapshot: str, fetch: Fetch, gap: float = REQUEST_GAP_SECONDS) -> tuple:
+    """The price file and the catalog, from one pass over the sets. A set whose prices
+    or products fail to download is skipped in both."""
     groups = json.loads(fetch(f"{BASE_URL}/tcgplayer/{POKEMON_CATEGORY}/groups"))["results"]
     prices: dict = {}
+    products: dict = {}
+    sets: dict = {}
     skipped = []
     for group in groups:
         group_id = group["groupId"]
-        time.sleep(gap)
         try:
-            body = json.loads(fetch(f"{BASE_URL}/tcgplayer/{POKEMON_CATEGORY}/{group_id}/prices"))
+            time.sleep(gap)
+            price_body = json.loads(fetch(f"{BASE_URL}/tcgplayer/{POKEMON_CATEGORY}/{group_id}/prices"))
+            time.sleep(gap)
+            product_body = json.loads(fetch(f"{BASE_URL}/tcgplayer/{POKEMON_CATEGORY}/{group_id}/products"))
         except (urllib.error.URLError, TimeoutError, ValueError) as error:
             print(f"Skipped group {group_id} ({group.get('name')}): {error}", file=sys.stderr)
             skipped.append(group_id)
             continue
-        add_prices(prices, body.get("results") or [])
-    return {
+        add_prices(prices, price_body.get("results") or [])
+        add_products(products, product_body.get("results") or [], group_id)
+        sets[str(group_id)] = set_name(group.get("name") or "")
+    price_file = {
         "v": FORMAT_VERSION,
         "snapshot": snapshot,
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -119,20 +163,28 @@ def build(snapshot: str, fetch: Fetch, gap: float = REQUEST_GAP_SECONDS) -> dict
         "skippedGroups": skipped,
         "prices": prices,
     }
+    # No dates in it, so it's byte for byte the same until TCGplayer adds products.
+    catalog = {"v": FORMAT_VERSION, "sets": sets, "products": products}
+    return price_file, catalog
 
 
 def price_count(file: dict) -> int:
     return sum(len(printings) for printings in file["prices"].values())
 
 
-def check(file: dict, min_prices: int = MIN_PRICES) -> None:
-    """Raises rather than let a bad night replace a good file."""
+def check(file: dict, catalog: dict, min_prices: int = MIN_PRICES,
+          min_products: int = MIN_CATALOG_PRODUCTS) -> None:
+    """Raises rather than let a bad night replace good files. Both are published
+    together or not at all, since publishing replaces the whole site."""
     groups, skipped = file["groups"], len(file["skippedGroups"])
     if groups == 0 or skipped / groups > MAX_FAILED_SHARE:
         raise SyncError(f"{skipped} of {groups} sets failed to download")
     count = price_count(file)
     if count < min_prices:
         raise SyncError(f"Only {count} prices, expected at least {min_prices}")
+    products = len(catalog["products"])
+    if products < min_products:
+        raise SyncError(f"Only {products} products in the catalog, expected at least {min_products}")
 
 
 def previous_snapshot(source: Optional[str], fetch: Fetch) -> Optional[str]:
@@ -148,15 +200,30 @@ def previous_snapshot(source: Optional[str], fetch: Fetch) -> Optional[str]:
         return None
 
 
-def write(file: dict, out: Path) -> None:
+def compact(value: dict) -> str:
+    # Compact and sorted, so a file is small and two days' files diff cleanly.
+    return json.dumps(value, separators=(",", ":"), sort_keys=True, ensure_ascii=False)
+
+
+def catalog_version(body: str) -> str:
+    return hashlib.sha256(body.encode()).hexdigest()[:16]
+
+
+def write_file(out: Path, name: str, body: str) -> None:
+    temporary = out / (name + ".tmp")
+    temporary.write_text(body, encoding="utf-8")
+    temporary.replace(out / name)
+
+
+def write(file: dict, catalog: dict, out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
-    # Compact and sorted, so a day's file is small and two days' files diff cleanly.
-    body = json.dumps(file, separators=(",", ":"), sort_keys=True)
-    temporary = out / (PRICES_FILE + ".tmp")
-    temporary.write_text(body)
-    temporary.replace(out / PRICES_FILE)
-    # Written last: it names a snapshot only once that snapshot's prices are in place.
-    (out / LAST_UPDATED_FILE).write_text(file["snapshot"] + "\n")
+    write_file(out, PRICES_FILE, compact(file))
+    catalog_body = compact(catalog)
+    write_file(out, CATALOG_FILE, catalog_body)
+    # After the catalog, so it never names one that isn't there yet.
+    write_file(out, CATALOG_VERSION_FILE, catalog_version(catalog_body) + "\n")
+    # Written last: it names a snapshot only once that snapshot's files are in place.
+    write_file(out, LAST_UPDATED_FILE, file["snapshot"] + "\n")
 
 
 def set_output(name: str, value: str) -> None:
@@ -168,7 +235,7 @@ def set_output(name: str, value: str) -> None:
 
 
 def main(argv: Optional[list] = None, fetch: Fetch = fetch, gap: float = REQUEST_GAP_SECONDS,
-         min_prices: int = MIN_PRICES) -> int:
+         min_prices: int = MIN_PRICES, min_products: int = MIN_CATALOG_PRODUCTS) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--out", type=Path, default=Path("public"), help="folder to write the files into")
     parser.add_argument("--previous", help="URL or path of the published last-updated.txt")
@@ -181,16 +248,17 @@ def main(argv: Optional[list] = None, fetch: Fetch = fetch, gap: float = REQUEST
         set_output("changed", "false")
         return 0
 
-    file = build(snapshot, fetch, gap)
+    file, catalog = build(snapshot, fetch, gap)
     try:
-        check(file, min_prices)
+        check(file, catalog, min_prices, min_products)
     except SyncError as error:
         print(f"Not publishing: {error}", file=sys.stderr)
         set_output("changed", "false")
         return 1
-    write(file, args.out)
-    print(f"Wrote {price_count(file)} prices for {len(file['prices'])} products "
-          f"from the {snapshot} snapshot ({len(file['skippedGroups'])} sets skipped).")
+    write(file, catalog, args.out)
+    print(f"Wrote {price_count(file)} prices for {len(file['prices'])} products and a catalog of "
+          f"{len(catalog['products'])} products from the {snapshot} snapshot "
+          f"({len(file['skippedGroups'])} sets skipped).")
     set_output("changed", "true")
     set_output("snapshot", snapshot)
     return 0
