@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Builds pokemon-prices.json: TCGplayer market prices for every Pokémon product,
-from TCGCSV's daily copy of TCGplayer's data — and pokemon-catalog.json beside it, each
-product's name, set, card number and rarity, so a pasted TCGplayer link can fill in a
-card's details.
+English and Japanese, from TCGCSV's daily copy of TCGplayer's data — and
+pokemon-catalog.json beside it, each product's name, set, card number and rarity, so a
+pasted TCGplayer link can fill in a card's details.
 
 TCGLedgr downloads that one file instead of calling TCGCSV from every phone, which
 TCGCSV asks apps not to do (https://tcgcsv.com/docs). Run once a day, after TCGCSV
@@ -28,7 +28,11 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 BASE_URL = "https://tcgcsv.com"
+# TCGplayer's categories for English and Japanese Pokémon. Their set and product IDs
+# never overlap, so both share one price file and one catalog.
 POKEMON_CATEGORY = 3
+POKEMON_JAPAN_CATEGORY = 85
+CATEGORIES = (POKEMON_CATEGORY, POKEMON_JAPAN_CATEGORY)
 USER_AGENT = "TCGLedgr-PriceSync/1.0 (+https://github.com/jordankmiller/tcgledgr-prices)"
 FORMAT_VERSION = 1
 
@@ -47,9 +51,11 @@ CATALOG_FILE = "pokemon-catalog.json"
 CATALOG_VERSION_FILE = "pokemon-catalog-version.txt"
 LAST_UPDATED_FILE = "last-updated.txt"
 
-# TCGplayer's era codes in front of set names: "SWSH12: Silver Tempest",
-# "SM - Cosmic Eclipse", "MEE: Mega Evolution Energies".
-SET_CODE_PREFIX = re.compile(r"^[A-Z]{2,5}[0-9]{0,3}(?::| -)\s+")
+# TCGplayer's set codes in front of set names: "SWSH12: Silver Tempest",
+# "SM - Cosmic Eclipse", "SV8a: Terastal Fest ex", "m1L: Mega Brave", "sEK: Blastoise
+# Starter Set VMAX", "L-P: Legends Promos", "SM5+: Ultra Force", "XY-Bx: Collection X",
+# "PtM: Mewtwo LV.X Collection Pack".
+SET_CODE_PREFIX = re.compile(r"^([A-Za-z0-9+-]{1,8})(?::| -)\s+")
 
 
 class SyncError(Exception):
@@ -111,8 +117,20 @@ def normalized_snapshot(text: str) -> str:
 
 
 def set_name(group_name: str) -> str:
-    """"SWSH12: Silver Tempest" → "Silver Tempest", the way sellers write it."""
-    return SET_CODE_PREFIX.sub("", group_name.strip(), count=1)
+    """"SWSH12: Silver Tempest" → "Silver Tempest", the way sellers write it. Only a
+    code is dropped — one word with a digit in it, or in capitals — never the first
+    word of a name: "Hidden Fates: Shiny Vault" stays whole. So does a code: a digit,
+    a + or -, all capitals, a capital after a small letter ("sA", "mG"), or three
+    letters at most ("Pt", "PtM")."""
+    name = group_name.strip()
+    match = SET_CODE_PREFIX.match(name)
+    if not match:
+        return name
+    code = match.group(1)
+    letters = "".join(c for c in code if c.isalpha())
+    is_code = (any(c.isdigit() or c in "+-" for c in code) or (len(letters) >= 2 and letters.isupper())
+               or (code[0].islower() and any(c.isupper() for c in code[1:])) or len(code) <= 3)
+    return name[match.end():] if is_code else name
 
 
 def extended(product: dict, name: str) -> Optional[str]:
@@ -134,20 +152,24 @@ def add_products(products: dict, rows: Iterable[dict], group_id: int) -> None:
 
 
 def build(snapshot: str, fetch: Fetch, gap: float = REQUEST_GAP_SECONDS) -> tuple:
-    """The price file and the catalog, from one pass over the sets. A set whose prices
-    or products fail to download is skipped in both."""
-    groups = json.loads(fetch(f"{BASE_URL}/tcgplayer/{POKEMON_CATEGORY}/groups"))["results"]
+    """The price file and the catalog, from one pass over every English and Japanese
+    set. A set whose prices or products fail to download is skipped in both."""
+    groups = []
+    for category in CATEGORIES:
+        for group in json.loads(fetch(f"{BASE_URL}/tcgplayer/{category}/groups"))["results"]:
+            groups.append((category, group))
     prices: dict = {}
     products: dict = {}
     sets: dict = {}
+    japanese = []
     skipped = []
-    for group in groups:
+    for category, group in groups:
         group_id = group["groupId"]
         try:
             time.sleep(gap)
-            price_body = json.loads(fetch(f"{BASE_URL}/tcgplayer/{POKEMON_CATEGORY}/{group_id}/prices"))
+            price_body = json.loads(fetch(f"{BASE_URL}/tcgplayer/{category}/{group_id}/prices"))
             time.sleep(gap)
-            product_body = json.loads(fetch(f"{BASE_URL}/tcgplayer/{POKEMON_CATEGORY}/{group_id}/products"))
+            product_body = json.loads(fetch(f"{BASE_URL}/tcgplayer/{category}/{group_id}/products"))
         except (urllib.error.URLError, TimeoutError, ValueError) as error:
             print(f"Skipped group {group_id} ({group.get('name')}): {error}", file=sys.stderr)
             skipped.append(group_id)
@@ -155,6 +177,8 @@ def build(snapshot: str, fetch: Fetch, gap: float = REQUEST_GAP_SECONDS) -> tupl
         add_prices(prices, price_body.get("results") or [])
         add_products(products, product_body.get("results") or [], group_id)
         sets[str(group_id)] = set_name(group.get("name") or "")
+        if category == POKEMON_JAPAN_CATEGORY:
+            japanese.append(str(group_id))
     price_file = {
         "v": FORMAT_VERSION,
         "snapshot": snapshot,
@@ -164,7 +188,8 @@ def build(snapshot: str, fetch: Fetch, gap: float = REQUEST_GAP_SECONDS) -> tupl
         "prices": prices,
     }
     # No dates in it, so it's byte for byte the same until TCGplayer adds products.
-    catalog = {"v": FORMAT_VERSION, "sets": sets, "products": products}
+    # "japanese" lists the Japanese sets; an app from before it ignores it.
+    catalog = {"v": FORMAT_VERSION, "sets": sets, "japanese": sorted(japanese, key=int), "products": products}
     return price_file, catalog
 
 

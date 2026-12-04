@@ -1,6 +1,6 @@
 # tcgledgr-prices
 
-TCGplayer market prices for every Pokémon product, rebuilt once a day for the TCGLedgr app.
+TCGplayer market prices for every Pokémon product, English and Japanese, rebuilt once a day for the TCGLedgr app.
 
 **The file:** https://jordankmiller.github.io/tcgledgr-prices/pokemon-prices.json
 
@@ -36,7 +36,8 @@ Every Pokémon product's name, set, card number and rarity, so a pasted TCGplaye
 ```json
 {
   "v": 1,
-  "sets": { "3170": "Silver Tempest" },
+  "sets": { "3170": "Silver Tempest", "23909": "Terastal Fest ex" },
+  "japanese": ["23909"],
   "products": {
     "451396": ["Lugia VSTAR", 3170, "139/195", "Ultra Rare"],
     "283388": ["Silver Tempest Booster Box", 3170, null, null]
@@ -45,7 +46,8 @@ Every Pokémon product's name, set, card number and rarity, so a pasted TCGplaye
 ```
 
 - `products` is keyed by TCGplayer product ID, as `[name, set ID, card number, rarity]`. Sealed product has no card number or rarity.
-- `sets` names each set ID, without TCGplayer's era code ("SWSH12: Silver Tempest" → "Silver Tempest").
+- `sets` names each set ID, without TCGplayer's set code ("SWSH12: Silver Tempest" → "Silver Tempest", "SV8a: Terastal Fest ex" → "Terastal Fest ex").
+- `japanese` lists the sets from TCGplayer's Pokémon Japan category. Their cards have English names and their own product IDs.
 - It has no dates in it, so it only changes when TCGplayer adds products. `pokemon-catalog-version.txt` beside it holds a fingerprint of it; the app downloads the catalog again only when that changes.
 
 ## How it runs
@@ -54,7 +56,7 @@ Every Pokémon product's name, set, card number and rarity, so a pasted TCGplaye
 
 1. Runs the tests.
 2. `sync.py` checks TCGCSV's `last-updated.txt` and stops if the published file already has that snapshot.
-3. Otherwise it downloads the prices and products for each Pokémon set (about 445 requests, 0.25 s apart, about 3 minutes) and writes `public/`.
+3. Otherwise it downloads the prices and products for every English and Japanese Pokémon set (about 1,370 requests, 0.25 s apart, about 10 minutes) and writes `public/`.
 4. The files are published only if under 5% of sets failed, the prices number at least 15,000 and the catalog at least 25,000 products. A bad night leaves yesterday's files in place.
 5. `public/` is pushed to the `gh-pages` branch as a single fresh commit, which GitHub Pages serves.
 
